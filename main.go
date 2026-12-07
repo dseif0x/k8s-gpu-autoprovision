@@ -32,6 +32,17 @@ type GPUNode struct {
 // (per node).
 const defaultScaleDownDelay = 5 * time.Minute
 
+// WakeLabel lets a pod that needs no GPU keep a managed node up, e.g. CI
+// runner pods whose builds run on the GPU node's CPUs. A pending or running
+// pod labeled gpu-autoprovision/wake=<node name> counts as demand for that
+// node: the node is woken (scale-up endpoint) and not powered off while such
+// a pod exists. The pod itself can run anywhere.
+const WakeLabel = "gpu-autoprovision/wake"
+
+// wakeRepeat is how often a node wanted through WakeLabel is woken again
+// while it runs no GPU pods (the controller cannot see whether it is up).
+const wakeRepeat = 3 * time.Minute
+
 func main() {
 	nodes := loadGPUNodes()
 	if len(nodes) == 0 {
@@ -50,6 +61,7 @@ func main() {
 	go watchGpuPods(client, trigger)
 
 	idleSince := make(map[string]time.Time)
+	wokenAt := make(map[string]time.Time)
 	ticker := time.NewTicker(10 * time.Second)
 	for {
 		select {
@@ -62,11 +74,12 @@ func main() {
 			default:
 			}
 		}
-		handleScaling(client, nodes, idleSince)
+		handleScaling(client, nodes, idleSince, wokenAt)
 	}
 }
 
-// watchGpuPods signals trigger whenever a pod that requests GPUs is pending.
+// watchGpuPods signals trigger whenever a pod that requests GPUs is pending,
+// or a pod with WakeLabel appears.
 // It re-establishes the watch whenever the API server closes it.
 func watchGpuPods(client *kubernetes.Clientset, trigger chan<- struct{}) {
 	for {
@@ -81,7 +94,11 @@ func watchGpuPods(client *kubernetes.Clientset, trigger chan<- struct{}) {
 				continue
 			}
 			pod, ok := ev.Object.(*v1.Pod)
-			if !ok || pod.Status.Phase != v1.PodPending || gpuRequest(pod) == 0 {
+			if !ok {
+				continue
+			}
+			wake := ev.Type == watch.Added && pod.Labels[WakeLabel] != ""
+			if !wake && (pod.Status.Phase != v1.PodPending || gpuRequest(pod) == 0) {
 				continue
 			}
 			select {
@@ -108,8 +125,8 @@ func gpuRequest(pod *v1.Pod) int {
 	return n
 }
 
-func handleScaling(client *kubernetes.Clientset, nodes []*GPUNode, idleSince map[string]time.Time) {
-	requested, nodeUsage, pending, err := collectGpuInfo(client)
+func handleScaling(client *kubernetes.Clientset, nodes []*GPUNode, idleSince, wokenAt map[string]time.Time) {
+	requested, nodeUsage, pending, wanted, err := collectGpuInfo(client)
 	if err != nil {
 		fmt.Println("❌ Error collecting GPU info:", err)
 		return
@@ -130,6 +147,24 @@ func handleScaling(client *kubernetes.Clientset, nodes []*GPUNode, idleSince map
 
 	available := currentCap - used
 	fmt.Printf("📊 Requested: %d GPUs | Used: %d | Available: %d | Pending: %d\n", requested, used, available, pending)
+
+	// -------------------- WAKE LABEL --------------------
+	now := time.Now()
+	for _, n := range nodes {
+		if wanted[n.Name] == 0 {
+			delete(wokenAt, n.Name)
+			continue
+		}
+		delete(idleSince, n.Name) // never idle while wanted
+		if nodeUsage[n.Name] > 0 {
+			continue // runs GPU pods, so it is up
+		}
+		if last, ok := wokenAt[n.Name]; !ok || now.Sub(last) >= wakeRepeat {
+			fmt.Printf("⏰ %d pod(s) labeled %s=%s: waking %s\n", wanted[n.Name], WakeLabel, n.Name, n.Name)
+			wokenAt[n.Name] = now
+			safePost(n.ScaleUpEndpoint)
+		}
+	}
 
 	// -------------------- SCALE UP --------------------
 	if pending > available {
@@ -174,11 +209,13 @@ func handleScaling(client *kubernetes.Clientset, nodes []*GPUNode, idleSince map
 
 	// -------------------- SCALE DOWN --------------------
 	// Only if there is an idle node (usage == 0) that is actually active
-	now := time.Now()
 
 	// Track which nodes are currently idle; clear entries for nodes that are no longer idle
 	var bestIdle *GPUNode
 	for _, n := range nodes {
+		if wanted[n.Name] > 0 {
+			continue // kept up by WakeLabel pods (timer reset above)
+		}
 		if usage, exists := nodeUsage[n.Name]; (exists && usage == 0) || !exists {
 			if _, seen := idleSince[n.Name]; !seen {
 				idleSince[n.Name] = now
@@ -204,15 +241,22 @@ func handleScaling(client *kubernetes.Clientset, nodes []*GPUNode, idleSince map
 	}
 }
 
-func collectGpuInfo(client *kubernetes.Clientset) (requested int, usage map[string]int, pending int, err error) {
+// collectGpuInfo also returns, per node name, how many pending or running pods
+// carry WakeLabel for it (wanted).
+func collectGpuInfo(client *kubernetes.Clientset) (requested int, usage map[string]int, pending int, wanted map[string]int, err error) {
 	usage = map[string]int{}
+	wanted = map[string]int{}
 	pods, err := client.CoreV1().Pods("").List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, 0, nil, err
 	}
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		if node := pod.Labels[WakeLabel]; node != "" && pod.DeletionTimestamp == nil &&
+			(pod.Status.Phase == v1.PodPending || pod.Status.Phase == v1.PodRunning) {
+			wanted[node]++
+		}
 		cnt := gpuRequest(pod)
 		if cnt == 0 {
 			continue
@@ -225,7 +269,7 @@ func collectGpuInfo(client *kubernetes.Clientset) (requested int, usage map[stri
 			usage[pod.Spec.NodeName] += cnt
 		}
 	}
-	return requested, usage, pending, nil
+	return requested, usage, pending, wanted, nil
 }
 
 func safePost(url string) {
