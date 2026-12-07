@@ -13,6 +13,7 @@ This controller monitors GPU resource requests in your Kubernetes cluster and au
 - **Webhook Integration**: Uses HTTP webhooks to control node lifecycle
 - **Multi-Node Support**: Manages multiple GPU node groups with different configurations
 - **Smart Scaling**: Prefers smaller nodes for scale-up and larger nodes for scale-down
+- **Wake Label**: Pods that need no GPU can keep a node up (e.g. CI builds on the GPU node's CPUs)
 
 ## How It Works
 
@@ -20,6 +21,20 @@ This controller monitors GPU resource requests in your Kubernetes cluster and au
 2. **Scale Up**: If pending GPU pods exceed available capacity, it powers on the smallest suitable nodes
 3. **Scale Down**: If nodes are completely idle (0 GPU usage), it powers off the largest idle node
 4. **Webhook Calls**: Node lifecycle changes are executed via HTTP POST to configured endpoints
+
+### Wake label
+
+A pod labeled `gpu-autoprovision/wake: <node name>` counts as demand for that node while it is
+pending or running, wherever it is scheduled: the node is woken (its scale-up endpoint, again every
+3 minutes while it runs no GPU pods) and is not powered off while such a pod exists. Once the last
+one is gone, the normal scale-down delay applies. Example: CI runner pods that build on a BuildKit
+daemon pinned to the GPU node.
+
+```yaml
+metadata:
+  labels:
+    gpu-autoprovision/wake: visus
+```
 
 ## Configuration
 
